@@ -8,6 +8,8 @@
     "TWILIO_FROM_NUMBER": "",
     "ALLOWED_NUMBERS": "+91XXXXXXXXXX",
     "MAX_CALLS_PER_DAY": "10",
-    "PUBLIC_BASE_URL": "https://your-tunnel-address"
+    "PUBLIC_BASE_URL": "https://your-tunnel-address",
+    "LOCAL_DEV": "",
+    "ALLOWED_USER_ID": ""
   }
 }

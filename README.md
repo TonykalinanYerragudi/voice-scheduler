@@ -17,6 +17,8 @@ Azurite) and a tunnel tool such as ngrok.
    `ALLOWED_NUMBERS` is a comma-separated list; no other number can be called.
    `MAX_CALLS_PER_DAY` (default 10, 0 stops all calls) limits the whole app per
    calendar day in India. Retries and attempts Twilio rejects count too.
+   Set `LOCAL_DEV` to `1` to skip Microsoft sign-in on your computer. The page then
+   works only at localhost, not through the tunnel. Leave `ALLOWED_USER_ID` blank.
 3. Install and start storage:
 
        python -m venv .venv
@@ -64,13 +66,30 @@ timer uses your computer's time zone.
 
 ## Deploying
 
-Set the same settings on the Function App, with `PUBLIC_BASE_URL` as its own
-https address. Open the page as `/api/app?code=<function key>`. That key gives
-full access to the API, so this suits a demo, not public users.
+Set the same settings on the Function App, except `LOCAL_DEV`, with `PUBLIC_BASE_URL`
+as its own https address. Then set up sign-in, so only you can use the page:
+
+1. In the Function App, open Settings > Authentication and add Microsoft as the
+   identity provider, for the current tenant only.
+2. Choose "Allow unauthenticated access". Twilio can't sign in, so the app does the
+   checks itself.
+3. Copy your Object ID from your user page in Microsoft Entra ID, and save it as the
+   `ALLOWED_USER_ID` app setting.
+4. Open `/api/app`. It sends you to Microsoft to sign in, then back to the page.
+
+| Request | Result |
+|---|---|
+| Not signed in | Page redirects to sign-in; messages API returns 401 |
+| Signed in as someone else | 403 |
+| `ALLOWED_USER_ID` missing, or Authentication switched off | 403 for everyone |
+| POST or DELETE whose `Origin` is missing or another site | 403 |
+
+`LOCAL_DEV` is ignored in Azure. Twilio's routes (`audio`, `twiml`, `call-status`) need
+no sign-in; they keep their own token and signature checks.
 
 ## Before real users
 
-- Sign-in, recipient consent and opt-out
+- Sign-in for more than one user, recipient consent and opt-out
 - Voicemail detection (voicemail currently counts as answered)
 - An India-licensed calling provider and a check of TRAI rules
 

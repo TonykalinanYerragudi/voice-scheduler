@@ -21,7 +21,8 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 import core, function_app
 
-FN = {f.get_function_name(): f.get_user_function() for f in function_app.app.get_functions()}
+FUNCTIONS = function_app.app.get_functions()  # the library allows this only once
+FN = {f.get_function_name(): f.get_user_function() for f in FUNCTIONS}
 
 
 def wav(seconds=3):
@@ -323,12 +324,125 @@ def test_sends_only_options_allowed_on_trial(monkeypatch):
     }]
 
 
-def test_http_create():
+ME, SITE = "11111111-2222-3333-4444-555555555555", "https://x.test"
+TWILIO_ROUTES = {"twiml", "audio", "call_status"}
+ROUTES = {f.get_function_name(): f.get_trigger() for f in FUNCTIONS
+          if f.get_trigger().type == "httpTrigger"}
+MINE = [("page", "GET"), ("create", "POST"), ("status", "GET"), ("cancel", "DELETE")]
+
+
+@pytest.fixture
+def azure(monkeypatch):
+    monkeypatch.delenv("LOCAL_DEV", raising=False)
+    for k, v in dict(WEBSITE_INSTANCE_ID="i", WEBSITE_AUTH_ENABLED="True", ALLOWED_USER_ID=ME).items():
+        monkeypatch.setenv(k, v)
+
+
+@pytest.fixture
+def local(monkeypatch):
+    for k in ("WEBSITE_INSTANCE_ID", "WEBSITE_SITE_NAME", "WEBSITE_AUTH_ENABLED", "ALLOWED_USER_ID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("LOCAL_DEV", "1")
+
+
+def ask(name, method, i="none", user=None, **headers):
+    headers = {k.replace("_", "-"): v for k, v in headers.items() if v is not None}
+    if user: headers["X-MS-CLIENT-PRINCIPAL-ID"] = user
+    return FN[name](func.HttpRequest(method, "/", body=b"", headers=headers, route_params={"id": i}))
+
+
+# What a request gets once it is let in: page, no audio, no such message.
+LET_IN = {"page": 200, "create": 400, "status": 404, "cancel": 404}
+
+
+def test_every_route_is_protected_or_for_twilio(azure):
+    assert set(ROUTES) == {n for n, _ in MINE} | TWILIO_ROUTES
+    for name, method in MINE:
+        assert ask(name, method, Origin=SITE).status_code == (302 if name == "page" else 401)
+
+
+@pytest.mark.parametrize("name,method", MINE)
+def test_only_the_allowed_user_gets_in(azure, name, method):
+    assert ask(name, method, user=ME, Origin=SITE).status_code == LET_IN[name]
+    for other in ("someone-else", ME + "0", ME[:-1]):
+        assert ask(name, method, user=other, Origin=SITE).status_code == 403
+
+
+def test_page_redirects_to_sign_in_and_back(azure):
+    r = ask("page", "GET")
+    assert r.status_code == 302
+    assert r.headers["Location"] == "/.auth/login/aad?post_login_redirect_uri=/api/app"
+
+
+@pytest.mark.parametrize("name,method", MINE)
+@pytest.mark.parametrize("setting,value", [
+    ("ALLOWED_USER_ID", None), ("ALLOWED_USER_ID", " "),
+    ("WEBSITE_AUTH_ENABLED", None), ("WEBSITE_AUTH_ENABLED", "False")])
+def test_refuses_everyone_if_not_set_up(azure, monkeypatch, name, method, setting, value):
+    monkeypatch.delenv(setting) if value is None else monkeypatch.setenv(setting, value)
+    for user in (None, ME, " "):
+        assert ask(name, method, user=user, Origin=SITE).status_code == 403
+
+
+@pytest.mark.parametrize("name,method", MINE)
+@pytest.mark.parametrize("azure_name", ["WEBSITE_INSTANCE_ID", "WEBSITE_SITE_NAME"])
+def test_local_dev_is_ignored_in_azure(azure, monkeypatch, name, method, azure_name):
+    monkeypatch.delenv("WEBSITE_INSTANCE_ID")
+    monkeypatch.setenv(azure_name, "x"); monkeypatch.setenv("LOCAL_DEV", "1")
+    go = lambda user=None: ask(name, method, user=user, Host="localhost:7071", Origin=SITE).status_code
+    assert go() == (302 if name == "page" else 401)
+    assert go("someone-else") == 403 and go(ME) == LET_IN[name]
+    monkeypatch.delenv("ALLOWED_USER_ID"); assert go(ME) == 403
+
+
+@pytest.mark.parametrize("name,method", MINE)
+def test_local_dev_works_only_on_localhost(local, monkeypatch, name, method):
+    here = dict(Host="localhost:7071", Origin="http://localhost:7071")
+    assert ask(name, method, **here).status_code == LET_IN[name]
+    for tunnel in (dict(Host="abc.tunnel.test"), dict(Host=None), dict(X_Forwarded_Host="abc.tunnel.test"),
+                   dict(X_Forwarded_For="1.2.3.4")):
+        assert ask(name, method, **{**here, **tunnel}).status_code == 403
+    for off in ("0", "", "true"):
+        monkeypatch.setenv("LOCAL_DEV", off)
+        assert ask(name, method, **here).status_code == 403
+
+
+@pytest.mark.parametrize("name,method", [("create", "POST"), ("cancel", "DELETE")])
+def test_changes_must_come_from_our_own_page(azure, monkeypatch, name, method):
+    for origin in (None, "", "null", "https://evil.test", SITE + ".evil.test", "http://x.test", "http://localhost:7071"):
+        assert ask(name, method, user=ME, Origin=origin).status_code == 403
+    monkeypatch.delenv("PUBLIC_BASE_URL")
+    assert ask(name, method, user=ME, Origin="").status_code == 403
+
+
+def test_refused_cancel_changes_nothing(azure, msg):
+    ask("cancel", "DELETE", msg, user="someone-else", Origin=SITE)
+    ask("cancel", "DELETE", msg, user=ME, Origin="https://evil.test")
+    assert row(msg)["status"] == "scheduled"
+    assert ask("cancel", "DELETE", msg, user=ME, Origin=SITE).status_code == 200
+    assert row(msg)["status"] == "cancelled"
+
+
+def test_twilio_routes_need_no_sign_in(azure, monkeypatch, msg):
+    monkeypatch.delenv("ALLOWED_USER_ID")
+    get = lambda name, t: FN[name](func.HttpRequest("GET", "/", body=b"", params={"token": t}, route_params={"id": msg})).status_code
+    assert get("twiml", core.twiml_token(msg)) == 200 and get("twiml", "bad") == 403
+    assert get("audio", core.audio_token(msg)) == 200 and get("audio", "bad") == 403
+    assert callback(msg, 1, "completed", 9) == 204 and callback(msg, 1, "completed", 9, sign=False) == 403
+
+
+def test_no_function_key_needed():
+    assert {str(t.auth_level.value).lower() for t in ROUTES.values()} == {"anonymous"}
+    assert "code=" not in Path(function_app.__file__).with_name("page.html").read_text()
+
+
+def test_http_create(azure):
     due = core.stamp(core.now() + timedelta(hours=1))
     def post(to):
         b = b"".join(f'--B\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in (("to", to), ("send_at", due)))
         b += b'--B\r\nContent-Disposition: form-data; name="audio"; filename="m.wav"\r\nContent-Type: audio/wav\r\n\r\n' + wav() + b"\r\n--B--\r\n"
-        return FN["create"](func.HttpRequest("POST", "/", body=b, headers={"Content-Type": "multipart/form-data; boundary=B"}))
+        return FN["create"](func.HttpRequest("POST", "/", body=b, headers={
+            "Content-Type": "multipart/form-data; boundary=B", "Origin": SITE, "X-MS-CLIENT-PRINCIPAL-ID": ME}))
     assert post("+919876543210").status_code == 201
     r = post("+919999999999")
     assert r.status_code == 400 and "ALLOWED" in json.loads(r.get_body())["error"]

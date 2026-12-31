@@ -21,8 +21,6 @@
 <p id="msg" role="status"></p>
 <script>
 const $ = id => document.getElementById(id);
-const code = new URLSearchParams(location.search).get("code");
-const api = p => p + (code ? "?code=" + encodeURIComponent(code) : "");
 let recorder, wav;
 
 // Phone providers can't play the browser's own format, so convert to 16 kHz mono WAV.
@@ -72,12 +70,13 @@ $("send").onclick = async () => {
   form.append("send_at", new Date($("at").value).toISOString());
   $("send").disabled = true;
   try {
-    const res = await fetch(api("messages"), { method: "POST", body: form });
+    const res = await fetch("messages", { method: "POST", body: form });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
     const poll = async () => {
-      const r = await fetch(api("messages/" + data.id));
+      const r = await fetch("messages/" + data.id);
       const m = await r.json();
+      if (!r.ok) return $("msg").textContent = m.error;
       $("msg").textContent = `Status: ${m.status} (due ${new Date(m.due_at).toLocaleString()})`
         + (m.status === "failed" && m.error ? `. Error: ${m.error}` : "");
       if (["scheduled", "calling"].includes(m.status)) setTimeout(poll, 10000);
