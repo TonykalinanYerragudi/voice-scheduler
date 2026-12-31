@@ -4,6 +4,8 @@ Record a message in your browser, pick a phone number and a time, and the app ca
 that number, plays your recording, waits 5 seconds and hangs up. If the line is busy
 or nobody answers, it tries again: 3 attempts in total, 10 minutes apart.
 
+<img src="docs/screenshot.png" width="420" alt="The app's page: a Start recording button, a phone number box, a date and time box, and a Schedule call button">
+
 > **Call only people who have agreed to receive your calls.** Automated calls are
 > regulated in many countries. You are responsible for following the rules where you
 > and the people you call live.
