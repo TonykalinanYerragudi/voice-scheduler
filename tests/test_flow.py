@@ -1,6 +1,7 @@
 """Needs Azurite running. Twilio is faked, so no real calls are placed."""
-import io, json, os, sys, uuid, wave
-from datetime import timedelta
+import io, json, logging, os, sys, uuid, wave
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # Unique names keep tests away from the real app's messages and recordings.
@@ -118,6 +119,129 @@ def test_default_storage_names(monkeypatch):
     monkeypatch.delenv("MESSAGES_TABLE"); monkeypatch.delenv("RECORDINGS_CONTAINER")
     assert core.table().table_name == "messages"
     assert core.blobs().container_name == "recordings"
+
+
+def new_message():
+    return core.create_message("+919876543210", core.stamp(core.now() + timedelta(hours=1)), wav())["RowKey"]
+
+
+def change(i, **values):
+    core.table().update_entity({"PartitionKey": "msg", "RowKey": i, **values}, mode=UpdateMode.MERGE)
+
+
+def alerts(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("CALL_ALERT")]
+
+
+def reject(*a): raise TwilioRestException(400, "u", "The number +91 98765-43210 is bad, token " + "ab" * 32)
+
+
+def test_daily_limit_counts_retries(msg, monkeypatch, caplog):
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", "2")
+    calls = []
+    fake = lambda *a: calls.append(a) or "CA1"
+    for n in (1, 2):
+        set_due(msg, -1); core.dispatch_due(fake); callback(msg, n, "busy")
+    assert alerts(caplog) == []
+    set_due(msg, -1); core.dispatch_due(fake)
+    assert len(calls) == 2
+    assert row(msg)["status"] == "failed" and row(msg)["attempts"] == 2
+    assert "daily limit of 2" in row(msg)["error"]
+    assert len(alerts(caplog)) == 1
+
+
+def test_rejected_calls_count_towards_limit(msg, monkeypatch):
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", "1")
+    set_due(msg, -1); core.dispatch_due(reject)
+    second = new_message()
+    set_due(second, -1); core.dispatch_due(lambda *a: pytest.fail())
+    assert "daily limit" in row(second)["error"]
+
+
+def test_limit_resets_at_midnight_in_india(msg, monkeypatch):
+    at = lambda text: monkeypatch.setattr(core, "now", lambda: datetime.fromisoformat(text))
+    at("2030-01-01T18:29:59+00:00")
+    assert core.take_call_slot(1) and not core.take_call_slot(1)
+    at("2030-01-01T18:30:00+00:00")
+    assert core.take_call_slot(1)
+
+
+def test_limit_holds_with_many_workers(msg):
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(lambda _: core.take_call_slot(3), range(8))) == 3
+
+
+def test_limit_setting(msg, monkeypatch):
+    monkeypatch.delenv("MAX_CALLS_PER_DAY", raising=False); assert core.daily_limit() == 10
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", " "); assert core.daily_limit() == 10
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", "ten"); set_due(msg, -1)
+    with pytest.raises(ValueError): core.dispatch_due(lambda *a: pytest.fail())
+    assert row(msg)["status"] == "scheduled"
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", "0"); core.dispatch_due(lambda *a: pytest.fail())
+    assert row(msg)["status"] == "failed"
+
+
+def test_alert_hides_private_values(msg, caplog):
+    set_due(msg, -1); core.dispatch_due(reject)
+    [line] = alerts(caplog)
+    assert line.startswith(f"CALL_ALERT id={msg} status=failed reason=The number [number] is bad")
+    assert "43210" not in caplog.text and "abab" not in line
+    assert [r.levelno for r in caplog.records if "CALL_ALERT" in r.getMessage()] == [logging.ERROR]
+
+
+@pytest.mark.parametrize("status", ["busy", "no-answer", "failed"])
+def test_one_alert_after_last_attempt(msg, caplog, status):
+    change(msg, status="calling", attempts=3)
+    callback(msg, 3, status); callback(msg, 3, status)
+    assert len(alerts(caplog)) == 1 and f"status={status} " in alerts(caplog)[0]
+
+
+def test_alerts_for_missed_and_unknown_but_not_delivered(msg, caplog):
+    def boom(*a): raise ConnectionError("+919876543210")
+    set_due(msg, -90); core.dispatch_due(boom)
+    second = new_message(); set_due(second, -1); core.dispatch_due(boom)
+    third = new_message(); set_due(third, -1); core.dispatch_due(lambda *a: "CA1")
+    callback(third, 1, "completed", 9)
+    assert row(third)["status"] == "delivered"
+    assert [a.split()[1:3] for a in alerts(caplog)] == [
+        [f"id={msg}", "status=missed"], [f"id={second}", "status=unknown"]]
+    assert "919876543210" not in caplog.text
+
+
+@pytest.mark.parametrize("late_status", ["busy", "completed"])
+def test_stuck_call_is_never_redialled(msg, caplog, late_status):
+    set_due(msg, -1); core.dispatch_due(lambda *a: "CA1")
+    ago = lambda m: core.stamp(core.now() - timedelta(minutes=m))
+    change(msg, calling_at=ago(29)); core.mark_stuck_calls()
+    assert row(msg)["status"] == "calling"
+    change(msg, calling_at=ago(31)); core.mark_stuck_calls(); core.mark_stuck_calls()
+    assert row(msg)["status"] == "unknown"
+    callback(msg, 1, late_status, 9)
+    assert row(msg)["status"] == {"busy": "busy", "completed": "delivered"}[late_status]
+    set_due(msg, -1); core.dispatch_due(lambda *a: pytest.fail())
+    assert len(alerts(caplog)) == 1
+
+
+def test_cleanup_deletes_only_old_finished_recordings(msg):
+    day = 24 * 60
+    has_audio = lambda i: core.blobs().get_blob_client(f"{i}.wav").exists()
+    old = {s: new_message() for s in core.FINISHED + ("scheduled", "calling")}
+    for s, i in old.items():
+        change(i, status=s); set_due(i, -31 * day)
+    change(msg, status="delivered"); set_due(msg, -29 * day)
+    core.delete_old_recordings(); core.delete_old_recordings()
+    assert {s for s, i in old.items() if has_audio(i)} == {"scheduled", "calling"}
+    assert has_audio(msg)
+    assert {s: row(i)["status"] for s, i in old.items()} == {s: s for s in old}
+    assert row(old["delivered"])["audio_deleted"] is True
+
+
+def test_timers_run_the_right_jobs(monkeypatch):
+    ran = []
+    for name in ("mark_stuck_calls", "dispatch_due", "delete_old_recordings"):
+        monkeypatch.setattr(core, name, lambda name=name: ran.append(name))
+    FN["every_minute"](None); FN["every_day"](None)
+    assert ran == ["mark_stuck_calls", "dispatch_due", "delete_old_recordings"]
 
 
 def test_cancel_and_missed(msg):

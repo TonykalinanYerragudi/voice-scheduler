@@ -10,7 +10,7 @@ import wave
 from datetime import datetime, timedelta, timezone
 
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import TableClient, UpdateMode
 from azure.storage.blob import ContainerClient
 from twilio.base.exceptions import TwilioRestException
@@ -24,6 +24,12 @@ RETRY_MINUTES = 10
 MAX_LATE_MINUTES = 60  # after an outage, don't place calls long past their time
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 MAX_AUDIO_SECONDS = 120
+COUNTS = "count"  # table partition holding one call counter per day
+INDIA = timezone(timedelta(hours=5, minutes=30))  # Asia/Kolkata has no daylight saving
+STUCK_MINUTES = 30
+KEEP_RECORDING_DAYS = 30
+ALERT_STATUSES = ("failed", "unknown", "missed", "busy", "no-answer")
+FINISHED = ALERT_STATUSES + ("delivered", "partial", "canceled", "cancelled")
 
 
 class BadRequest(ValueError):
@@ -119,6 +125,44 @@ def save(entity, etag):
         return False
 
 
+def alert(message_id, status, reason):
+    """One log line per failed message. Hides phone numbers, tokens and account ids."""
+    reason = re.sub(r"(AC)?[0-9a-fA-F]{32,}", "[hidden]", reason)
+    reason = re.sub(r"\+?\d[\d\s()-]{6,}\d", "[number]", reason)
+    logging.error("CALL_ALERT id=%s status=%s reason=%s", message_id, status, " ".join(reason.split()))
+
+
+def finish(entity, status, reason):
+    """Save a failure, then log it, unless another worker changed the row first."""
+    entity.update(status=status, error=reason)
+    if save(entity, entity.metadata["etag"]):
+        alert(entity["RowKey"], status, reason)
+
+
+def daily_limit():
+    return int(os.environ.get("MAX_CALLS_PER_DAY", "").strip() or 10)
+
+
+def take_call_slot(limit):
+    """Count one call for today in India. False means the limit is already used up."""
+    day = now().astimezone(INDIA).strftime("%Y-%m-%d")
+    while True:
+        try:
+            row = table().get_entity(COUNTS, day)
+        except ResourceNotFoundError:
+            try:
+                table().create_entity({"PartitionKey": COUNTS, "RowKey": day, "calls": 0})
+            except ResourceExistsError:
+                pass
+            continue
+        if row["calls"] >= limit:
+            return False
+        row["calls"] += 1
+        if save(row, row.metadata["etag"]):
+            return True
+        # Another worker counted a call at the same moment, so read again.
+
+
 def cancel_message(message_id):
     entity = table().get_entity(PARTITION, message_id)
     if entity["status"] != "scheduled":
@@ -149,6 +193,7 @@ def place_call(message_id, to, attempt):
 
 def dispatch_due(call=place_call):
     current = now()
+    limit = daily_limit()  # an invalid setting stops here, before any call
     due = table().query_entities(
         "PartitionKey eq @p and status eq 'scheduled' and due_at le @t",
         parameters={"p": PARTITION, "t": stamp(current)},
@@ -156,45 +201,75 @@ def dispatch_due(call=place_call):
     for entity in list(due):
         message_id = entity["RowKey"]
         if entity["due_at"] < stamp(current - timedelta(minutes=MAX_LATE_MINUTES)):
-            entity["status"] = "missed"
-            save(entity, entity.metadata["etag"])
+            finish(entity, "missed", f"Not called: over {MAX_LATE_MINUTES} minutes late.")
             continue
         # The list may have changed since this message was scheduled.
         if not is_allowed(entity["to"]):
-            logging.error("Not calling %s: number is not in ALLOWED_NUMBERS", message_id)
-            entity["status"] = "failed"
-            entity["error"] = "Not called: this number is not in ALLOWED_NUMBERS."
-            save(entity, entity.metadata["etag"])
+            finish(entity, "failed", "Not called: this number is not in ALLOWED_NUMBERS.")
             continue
         # Claim before dialling: two workers can never both place this call.
         entity["status"] = "calling"
+        entity["calling_at"] = stamp(now())
         entity["attempts"] += 1
         if not save(entity, entity.metadata["etag"]):
             continue
         update = {"PartitionKey": PARTITION, "RowKey": message_id}
-        try:
-            update["call_sid"] = call(message_id, entity["to"], entity["attempts"])
-        except TwilioRestException as error:
-            logging.error("Twilio rejected %s: %s", message_id, error.msg)
-            update.update(status="failed", error=str(error.msg)[:500])
-        except Exception:
-            # The call may or may not have been placed, so never redial automatically.
-            logging.exception("Unknown result for %s", message_id)
-            update.update(status="unknown")
+        if not take_call_slot(limit):
+            update.update(status="failed", attempts=entity["attempts"] - 1,
+                          error=f"Not called: daily limit of {limit} calls reached.")
+        else:
+            try:
+                update["call_sid"] = call(message_id, entity["to"], entity["attempts"])
+            except TwilioRestException as error:
+                update.update(status="failed", error=str(error.msg)[:500])
+            except Exception as error:
+                # The call may or may not have been placed, so never redial automatically.
+                update.update(status="unknown", error=f"Unclear if the call was placed ({type(error).__name__}).")
         table().update_entity(update, mode=UpdateMode.MERGE)
+        if "error" in update:
+            alert(message_id, update["status"], update["error"])
+
+
+def mark_stuck_calls():
+    """Twilio never reported back. The call may have happened, so don't redial."""
+    stuck = table().query_entities(
+        "PartitionKey eq @p and status eq 'calling' and calling_at lt @t",
+        parameters={"p": PARTITION, "t": stamp(now() - timedelta(minutes=STUCK_MINUTES))},
+    )
+    for entity in list(stuck):
+        finish(entity, "unknown", f"No result from Twilio after {STUCK_MINUTES} minutes.")
+
+
+def delete_old_recordings():
+    """Delete old audio but keep the message row as history."""
+    old = table().query_entities(
+        "PartitionKey eq @p and due_at lt @t",
+        parameters={"p": PARTITION, "t": stamp(now() - timedelta(days=KEEP_RECORDING_DAYS))},
+    )
+    for entity in list(old):
+        if entity["status"] not in FINISHED or entity.get("audio_deleted"):
+            continue
+        try:
+            blobs().delete_blob(f"{entity['RowKey']}.wav")
+        except ResourceNotFoundError:
+            pass  # already gone
+        entity["audio_deleted"] = True
+        save(entity, entity.metadata["etag"])
 
 
 def record_result(message_id, attempt, call_status, duration):
     entity = table().get_entity(PARTITION, message_id)
     if entity["status"] not in ("calling", "unknown") or entity["attempts"] != attempt:
         return  # repeated or out-of-date callback
+    late = entity["status"] == "unknown"  # already alerted, and must never be redialled
     if call_status == "completed":
         heard_all = duration >= entity["audio_seconds"]
         entity["status"] = "delivered" if heard_all else "partial"
         entity["call_seconds"] = duration
-    elif call_status in ("busy", "no-answer") and attempt < MAX_ATTEMPTS:
+    elif call_status in ("busy", "no-answer") and attempt < MAX_ATTEMPTS and not late:
         entity["status"] = "scheduled"
         entity["due_at"] = stamp(now() + timedelta(minutes=RETRY_MINUTES))
     else:
         entity["status"] = call_status
-    save(entity, entity.metadata["etag"])
+    if save(entity, entity.metadata["etag"]) and not late and entity["status"] in ALERT_STATUSES:
+        alert(message_id, entity["status"], f"Twilio reported {call_status} on attempt {attempt}.")

@@ -101,4 +101,10 @@ def call_status(req: func.HttpRequest) -> func.HttpResponse:
 
 @app.timer_trigger(schedule="0 * * * * *", arg_name="timer")
 def every_minute(timer: func.TimerRequest) -> None:
+    core.mark_stuck_calls()
     core.dispatch_due()
+
+
+@app.timer_trigger(schedule="0 30 20 * * *", arg_name="timer")  # 20:30 UTC is 2:00 AM in India
+def every_day(timer: func.TimerRequest) -> None:
+    core.delete_old_recordings()
