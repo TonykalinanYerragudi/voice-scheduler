@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schedule a voice call</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 26rem; margin: 2rem auto; padding: 0 1rem; color: #1c2733; }
+  label { display: block; margin-top: 1.25rem; font-weight: 600; }
+  input, button { font: inherit; padding: .7rem; width: 100%; box-sizing: border-box; margin-top: .35rem; border: 1px solid #8a97a5; border-radius: 6px; }
+  button { background: #14507a; color: #fff; border: 0; margin-top: 1.25rem; }
+  button.on { background: #b3261e; }
+  button:disabled { opacity: .5; }
+  audio { width: 100%; margin-top: 1rem; }
+</style>
+<h1>Schedule a voice call</h1>
+<button id="rec">Start recording</button>
+<audio id="preview" controls hidden></audio>
+<label>Phone number <input id="to" type="tel" placeholder="+919876543210"></label>
+<label>Call at <input id="at" type="datetime-local"></label>
+<button id="send" disabled>Schedule call</button>
+<p id="msg" role="status"></p>
+<script>
+const $ = id => document.getElementById(id);
+const code = new URLSearchParams(location.search).get("code");
+const api = p => p + (code ? "?code=" + encodeURIComponent(code) : "");
+let recorder, wav;
+
+// Phone providers can't play the browser's own format, so convert to 16 kHz mono WAV.
+async function toWav(blob) {
+  const ctx = new AudioContext();
+  const src = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const off = new OfflineAudioContext(1, Math.ceil(src.duration * 16000), 16000);
+  const node = off.createBufferSource();
+  node.buffer = src; node.connect(off.destination); node.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const text = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  text(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); text(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  text(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  pcm.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  return new Blob([v], { type: "audio/wav" });
+}
+
+$("rec").onclick = async () => {
+  if (recorder?.state === "recording") return recorder.stop();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const parts = [];
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => parts.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      $("rec").textContent = "Record again"; $("rec").className = "";
+      wav = await toWav(new Blob(parts));
+      $("preview").src = URL.createObjectURL(wav);
+      $("preview").hidden = false; $("send").disabled = false;
+    };
+    recorder.start();
+    $("rec").textContent = "Stop recording"; $("rec").className = "on";
+  } catch { $("msg").textContent = "Microphone access is needed to record."; }
+};
+
+$("send").onclick = async () => {
+  if (!$("at").value) return $("msg").textContent = "Pick a time for the call.";
+  const form = new FormData();
+  form.append("audio", wav, "message.wav");
+  form.append("to", $("to").value);
+  form.append("send_at", new Date($("at").value).toISOString());
+  $("send").disabled = true;
+  try {
+    const res = await fetch(api("messages"), { method: "POST", body: form });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    const poll = async () => {
+      const r = await fetch(api("messages/" + data.id));
+      const m = await r.json();
+      $("msg").textContent = `Status: ${m.status} (due ${new Date(m.due_at).toLocaleString()})`
+        + (m.status === "failed" && m.error ? `. Error: ${m.error}` : "");
+      if (["scheduled", "calling"].includes(m.status)) setTimeout(poll, 10000);
+    };
+    poll();
+  } catch (e) { $("msg").textContent = e.message; }
+  $("send").disabled = false;
+};
+</script>
+</html>

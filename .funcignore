@@ -1,0 +1,5 @@
+.azurite/
+local.settings.json
+.venv
+tests
+.git
