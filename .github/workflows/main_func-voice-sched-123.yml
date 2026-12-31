@@ -8,6 +8,8 @@ on:
   push:
     branches:
       - 'main'
+    paths-ignore:
+      - 'README.md' # a push that changes only this file is not deployed
   workflow_dispatch:
 
 env:
@@ -29,26 +31,35 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Create and start virtual environment
+      - name: Install dependencies for the tests
+        run: pip install -r requirements.txt pytest
+
+      - name: Start Azurite, the local storage the tests use
         run: |
-          python -m venv venv
-          source venv/bin/activate
+          npx --yes azurite@3.38.0 --silent --inMemoryPersistence --skipApiVersionCheck > "$RUNNER_TEMP/azurite.log" 2>&1 &
+          for port in 10000 10001 10002; do
+            for i in {1..60}; do
+              (: < /dev/tcp/127.0.0.1/$port) 2>/dev/null && continue 2
+              sleep 1
+            done
+            echo "Azurite did not start on port $port"
+            cat "$RUNNER_TEMP/azurite.log"
+            exit 1
+          done
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      # The deploy job needs this job, so a failed test stops the deployment.
+      - name: Run all tests
+        run: python -m pytest -v
 
-      # Optional: Add step to run tests here
-
+      # Only committed files, without tests, docs or workflows. Azure installs the packages.
       - name: Zip artifact for deployment
-        run: zip release.zip ./* -r
+        run: git archive --format=zip --output=release.zip HEAD -- . ':(exclude)tests' ':(exclude).github' ':(exclude)README.md'
 
       - name: Upload artifact for deployment job
         uses: actions/upload-artifact@v4
         with:
           name: python-app
-          path: |
-            release.zip
-            !venv/
+          path: release.zip
 
   deploy:
     runs-on: ubuntu-latest
@@ -80,6 +91,5 @@ jobs:
         id: deploy-to-function
         with:
           app-name: 'func-voice-sched-123'
-          slot-name: 'Production'
           package: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
-          
+          remote-build: true # Flex Consumption: Azure installs requirements.txt
