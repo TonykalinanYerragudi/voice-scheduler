@@ -54,6 +54,10 @@ numbers and tokens are hidden. A busy or unanswered call that will be retried is
 logged. If Twilio reports back late on an `unknown` message, its status is corrected
 without a second alert.
 
+If `MAX_CALLS_PER_DAY` is not a whole number of 0 or more, no calls are placed and
+`CALL_ALERT id=none status=wrong-setting` is logged every minute until it is fixed.
+Waiting messages stay scheduled, but are marked missed once over an hour late.
+
 Once a day (20:30 UTC, 2:00 AM in India), recordings of finished messages that were
 due over 30 days ago are deleted. The message history is kept. When run locally, the
 timer uses your computer's time zone.

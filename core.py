@@ -31,6 +31,10 @@ KEEP_RECORDING_DAYS = 30
 ALERT_STATUSES = ("failed", "unknown", "missed", "busy", "no-answer")
 FINISHED = ALERT_STATUSES + ("delivered", "partial", "canceled", "cancelled")
 
+# Their detailed logs include request addresses, which contain the Account SID.
+logging.getLogger("twilio").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.INFO)
+
 
 class BadRequest(ValueError):
     pass
@@ -140,7 +144,9 @@ def finish(entity, status, reason):
 
 
 def daily_limit():
-    return int(os.environ.get("MAX_CALLS_PER_DAY", "").strip() or 10)
+    """The limit, or None if the setting is wrong."""
+    text = os.environ.get("MAX_CALLS_PER_DAY", "").strip() or "10"
+    return int(text) if text.isdecimal() else None
 
 
 def take_call_slot(limit):
@@ -193,7 +199,10 @@ def place_call(message_id, to, attempt):
 
 def dispatch_due(call=place_call):
     current = now()
-    limit = daily_limit()  # an invalid setting stops here, before any call
+    limit = daily_limit()
+    if limit is None:
+        alert("none", "wrong-setting",
+              "MAX_CALLS_PER_DAY must be a whole number, 0 or more. No calls are being placed.")
     due = table().query_entities(
         "PartitionKey eq @p and status eq 'scheduled' and due_at le @t",
         parameters={"p": PARTITION, "t": stamp(current)},
@@ -207,6 +216,8 @@ def dispatch_due(call=place_call):
         if not is_allowed(entity["to"]):
             finish(entity, "failed", "Not called: this number is not in ALLOWED_NUMBERS.")
             continue
+        if limit is None:
+            continue  # stays scheduled, so it can still go out if the setting is fixed in time
         # Claim before dialling: two workers can never both place this call.
         entity["status"] = "calling"
         entity["calling_at"] = stamp(now())

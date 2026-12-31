@@ -12,6 +12,7 @@ os.environ.update(AzureWebJobsStorage="UseDevelopmentStorage=true", TWILIO_AUTH_
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import azure.functions as func
 import pytest
+import requests
 from azure.data.tables import UpdateMode
 from twilio.base.exceptions import TwilioRestException
 from twilio.http import HttpClient
@@ -174,11 +175,42 @@ def test_limit_holds_with_many_workers(msg):
 def test_limit_setting(msg, monkeypatch):
     monkeypatch.delenv("MAX_CALLS_PER_DAY", raising=False); assert core.daily_limit() == 10
     monkeypatch.setenv("MAX_CALLS_PER_DAY", " "); assert core.daily_limit() == 10
-    monkeypatch.setenv("MAX_CALLS_PER_DAY", "ten"); set_due(msg, -1)
-    with pytest.raises(ValueError): core.dispatch_due(lambda *a: pytest.fail())
-    assert row(msg)["status"] == "scheduled"
-    monkeypatch.setenv("MAX_CALLS_PER_DAY", "0"); core.dispatch_due(lambda *a: pytest.fail())
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", "0"); set_due(msg, -1)
+    core.dispatch_due(lambda *a: pytest.fail())
     assert row(msg)["status"] == "failed"
+
+
+@pytest.mark.parametrize("wrong", ["ten", "-1", "2.5", "1e3"])
+def test_wrong_limit_setting_alerts_and_places_no_calls(msg, monkeypatch, caplog, wrong):
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", wrong)
+    set_due(msg, -1); core.dispatch_due(lambda *a: pytest.fail())
+    assert row(msg)["status"] == "scheduled" and row(msg)["attempts"] == 0
+    [line] = alerts(caplog)
+    assert "status=wrong-setting" in line and "MAX_CALLS_PER_DAY" in line
+    set_due(msg, -90); core.dispatch_due(lambda *a: pytest.fail())
+    assert row(msg)["status"] == "missed"
+    second = new_message(); set_due(second, -1)
+    monkeypatch.setenv("MAX_CALLS_PER_DAY", "5"); core.dispatch_due(lambda *a: "CA1")
+    assert row(second)["status"] == "calling"
+
+
+def test_twilio_library_does_not_log_private_values(monkeypatch, caplog):
+    def answer(session, request, **kwargs):
+        r = requests.Response(); r.status_code = 201; r._content = b'{"sid": "CA1"}'
+        return r
+    monkeypatch.setattr(requests.Session, "send", answer)
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "ACprivate")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+15005550006")
+    caplog.set_level(logging.DEBUG)
+    assert core.place_call("abc", "+919876543210", 1) == "CA1"
+    for private in ("ACprivate", "api.twilio.com", "9876543210", "5005550006", "token="):
+        assert private not in caplog.text
+    logging.getLogger("twilio.http_client").error("real problem")
+    assert "real problem" in caplog.text
+    # Prove this test would notice: with the library's own logging on, the address appears.
+    with caplog.at_level(logging.INFO, logger="twilio"):
+        core.place_call("abc", "+919876543210", 1)
+    assert "ACprivate" in caplog.text
 
 
 def test_alert_hides_private_values(msg, caplog):
